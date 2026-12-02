@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-بوت تليجرام خاص لتحميل الفيديوهات من كل المنصات (تيك توك، يوتيوب، انستجرام،
+بوت تليجرام لتحميل الفيديوهات من كل المنصات (تيك توك، يوتيوب، انستجرام،
 فيسبوك، إكس، سناب شات، بنترست، ساوندكلاود، لايكي، كواي...).
 
-- خاص: يشتغل مع مالك واحد بس (أول واحد يعمل /start، أو OWNER_ID من البيئة).
-- استخدام: ابعت رابط الفيديو وهيجيلك الفيديو، ومعاه زرار تحويل لصوت MP3.
+- عام: أي حد يقدر يستخدمه.
+- حماية خفيفة عشان الاستضافة المجانية: تحميل واحد شغال لكل مستخدم،
+  فترة انتظار قصيرة بين التحميلات، وحد أقصى للتحميلات المتزامنة.
+- استخدام: ابعت رابط الفيديو وهيجيلك، ومعاه زرار تحويل لصوت MP3.
 - تيك توك بينزل بدون علامة مائية لما تكون متاحة.
 """
 
@@ -16,6 +18,7 @@ import re
 import shutil
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import yt_dlp
@@ -30,37 +33,32 @@ from telegram.ext import (
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)  # منع ظهور التوكن في السجلات
 log = logging.getLogger("videobot")
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]  # من BotFather - متتحطش في الكود أبدًا
 MAX_MB = int(os.environ.get("MAX_MB", "48"))  # حد تليجرام للبوتات 50MB - بنسيب هامش
+COOLDOWN_SEC = int(os.environ.get("COOLDOWN_SEC", "30"))  # انتظار بين تحميلات المستخدم الواحد
+MAX_PARALLEL = int(os.environ.get("MAX_PARALLEL", "3"))  # أقصى تحميلات متزامنة على السيرفر
+DOWNLOAD_TIMEOUT = int(os.environ.get("DOWNLOAD_TIMEOUT", "300"))  # مهلة التحميل الواحد بالثواني
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-OWNER_FILE = os.path.join(BASE_DIR, "owner.txt")
 COOKIES_FILE = os.path.join(BASE_DIR, "cookies.txt")  # اختياري: كوكيز يوتيوب/انستجرام
 
 URL_RE = re.compile(r"https?://[^\s]+")
 
+user_busy: set[int] = set()          # مستخدم عنده تحميل شغال حاليًا
+user_last_done: dict[int, float] = {}  # آخر مرة خلّص فيها تحميل
+global_slots = asyncio.Semaphore(MAX_PARALLEL)
 
-def get_owner() -> int:
-    env = os.environ.get("OWNER_ID", "").strip()
-    if env.isdigit():
-        return int(env)
-    try:
-        with open(OWNER_FILE, encoding="utf-8") as f:
-            return int(f.read().strip())
-    except Exception:
-        return 0
-
-
-def set_owner(uid: int) -> None:
-    with open(OWNER_FILE, "w", encoding="utf-8") as f:
-        f.write(str(uid))
-
-
-def is_owner(update: Update) -> bool:
-    owner = get_owner()
-    return owner != 0 and update.effective_user is not None and update.effective_user.id == owner
+WELCOME = (
+    "أهلًا 👋 أنا بوت تحميل الفيديوهات.\n\n"
+    "ابعتلي رابط أي فيديو من تيك توك أو يوتيوب أو انستجرام أو فيسبوك أو إكس أو أي منصة، وهنزلهولك على طول.\n"
+    "• تيك توك بينزل بدون علامة مائية لما تكون متاحة.\n"
+    "• عايز الصوت بس؟ ابعت كلمة «صوت» قبل الرابط.\n"
+    "• بعد ما الفيديو يوصل هتلاقي زرار «تحويل لصوت MP3».\n\n"
+    f"ملحوظة: تحميل واحد في المرة لكل شخص، وحد الحجم {MAX_MB} ميجا تقريبًا (حدود تليجرام)."
+)
 
 
 def base_opts(workdir: str) -> dict:
@@ -111,31 +109,27 @@ def download_media(url: str, mode: str = "video") -> tuple[str, str]:
     return find_file(workdir), title
 
 
+def cleanup(path: str) -> None:
+    shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    uid = update.effective_user.id
-    owner = get_owner()
-    if owner == 0:
-        set_owner(uid)
-        await update.message.reply_text(
-            "✅ تم ربط البوت بحسابك - البوت ده خاص بيك إنت بس.\n\n"
-            "ابعتلي أي رابط فيديو من تيك توك أو يوتيوب أو انستجرام أو فيسبوك أو إكس أو أي منصة، "
-            "وهنزلهولك على طول. ولو عايز الصوت بس، ابعت: صوت + الرابط."
-        )
-        log.info("owner claimed: %s", uid)
-    elif uid == owner:
-        await update.message.reply_text(
-            "أهلًا 👋 ابعت رابط الفيديو وهنزلهولك.\n"
-            "• لو عايز الصوت بس: ابعت كلمة «صوت» قبل الرابط.\n"
-            "• بعد ما الفيديو يوصل هتلاقي زرار «تحويل لصوت MP3»."
-        )
-    else:
-        await update.message.reply_text("البوت ده خاص، مش متاح للاستخدام العام.")
+    await update.message.reply_text(WELCOME)
+
+
+def check_rate_limit(user_id: int) -> str | None:
+    """يرجع رسالة رفض لو المستخدم متجاوز الحدود، أو None لو ماشي."""
+    if user_id in user_busy:
+        return "⏳ عندك تحميل شغال دلوقتي، استنى ما يخلص وبعدين ابعت اللينك الجديد."
+    last = user_last_done.get(user_id, 0)
+    wait = int(COOLDOWN_SEC - (time.time() - last))
+    if wait > 0:
+        return f"⏳ استنى {wait} ثانية وبعدين ابعت اللينك تاني (حماية السيرفر المجاني)."
+    return None
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_owner(update):
-        await update.message.reply_text("البوت ده خاص، مش متاح للاستخدام العام.")
-        return
+    user_id = update.effective_user.id
     text = (update.message.text or "").strip()
     mode = "video"
     if text.startswith("صوت"):
@@ -145,25 +139,39 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not m:
         await update.message.reply_text("ابعت رابط فيديو صحيح، ولو عايز الصوت بس اكتب «صوت» قبل الرابط.")
         return
-    await run_download(update, context, m.group(0), mode)
+    block = check_rate_limit(user_id)
+    if block:
+        await update.message.reply_text(block)
+        return
+    await run_download(update, m.group(0), mode, user_id)
 
 
-async def run_download(update: Update, context: ContextTypes.DEFAULT_TYPE, url: str, mode: str) -> None:
+async def run_download(update: Update, url: str, mode: str, user_id: int) -> None:
     status = await update.message.reply_text("⏳ جاري التحميل..." if mode == "video" else "⏳ جاري استخراج الصوت...")
+    user_busy.add(user_id)
+    await global_slots.acquire()
+    path = None
     try:
-        path, title = await asyncio.to_thread(download_media, url, mode)
+        path, title = await asyncio.wait_for(asyncio.to_thread(download_media, url, mode), timeout=DOWNLOAD_TIMEOUT)
+    except asyncio.TimeoutError:
+        await status.edit_text("❌ التحميل خد وقت طويل أوي واتلغى. جرّب فيديو أقصر أو رابط تاني.")
+        return
     except Exception as e:
-        log.warning("download failed: %s", e)
+        log.warning("download failed: %s", type(e).__name__)
         await status.edit_text(
             "❌ مقدرتش أنزل من الرابط ده.\n"
             "ممكن يكون الفيديو خاص أو محذوف، أو المنصة بتمنع التحميل من السيرفر حاليًا. جرّب رابط تاني."
         )
         return
+    finally:
+        global_slots.release()
+        user_busy.discard(user_id)
+        user_last_done[user_id] = time.time()
     try:
         size_mb = os.path.getsize(path) / (1024 * 1024)
         if size_mb > MAX_MB:
             await status.edit_text(
-                f"❌ الفيديو كبير أوي ({size_mb:.0f} ميجا) - حد تليجرام للبوتات {MAX_MB} ميجا تقريبًا.\n"
+                f"❌ الفيديو كبير أوي ({size_mb:.0f} ميجا) - الحد {MAX_MB} ميجا تقريبًا.\n"
                 "ممكن تبعت «صوت + الرابط» وتحمله صوت بس."
             )
             return
@@ -179,31 +187,41 @@ async def run_download(update: Update, context: ContextTypes.DEFAULT_TYPE, url: 
                 await update.message.reply_video(video=f, caption=caption, supports_streaming=True, reply_markup=kb)
         await status.delete()
     finally:
-        shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+        if path:
+            cleanup(path)
 
 
 async def audio_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     q = update.callback_query
     await q.answer()
-    if not is_owner(update):
-        return
+    user_id = q.from_user.id
     data = q.data or ""
     if not data.startswith("audio|"):
         return
+    block = check_rate_limit(user_id)
+    if block:
+        await q.message.reply_text(block)
+        return
     url = data.split("|", 1)[1]
     await q.message.reply_text("⏳ جاري استخراج الصوت...")
+    user_busy.add(user_id)
+    await global_slots.acquire()
+    path = None
     try:
-        path, title = await asyncio.to_thread(download_media, url, "audio")
+        path, title = await asyncio.wait_for(asyncio.to_thread(download_media, url, "audio"), timeout=DOWNLOAD_TIMEOUT)
         with open(path, "rb") as f:
             await q.message.reply_audio(audio=f, title=title[:200], filename="audio.mp3")
+    except asyncio.TimeoutError:
+        await q.message.reply_text("❌ استخراج الصوت خد وقت طويل أوي واتلغى.")
     except Exception as e:
-        log.warning("audio failed: %s", e)
+        log.warning("audio failed: %s", type(e).__name__)
         await q.message.reply_text("❌ مقدرتش أستخرج الصوت من الرابط ده.")
     finally:
-        try:
-            shutil.rmtree(os.path.dirname(path), ignore_errors=True)
-        except Exception:
-            pass
+        global_slots.release()
+        user_busy.discard(user_id)
+        user_last_done[user_id] = time.time()
+        if path:
+            cleanup(path)
 
 
 def start_health_server() -> None:
