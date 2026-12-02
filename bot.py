@@ -172,11 +172,19 @@ async def run_download(update: Update, url: str, mode: str, user_id: int) -> Non
         await status.edit_text("❌ التحميل خد وقت طويل أوي واتلغى. جرّب فيديو أقصر أو رابط تاني.")
         return
     except Exception as e:
-        log.warning("download failed: %s", type(e).__name__)
-        await status.edit_text(
-            "❌ مقدرتش أنزل من الرابط ده.\n"
-            "ممكن يكون الفيديو خاص أو محذوف، أو المنصة بتمنع التحميل من السيرفر حاليًا. جرّب رابط تاني."
-        )
+        low = str(e).lower()
+        log.warning("download failed: %s", low[:300])
+        if "unsupported url" in low:
+            text = "❌ الرابط ده مش مدعوم. ابعت رابط منشور فيديو من تيك توك أو انستجرام أو فيسبوك أو إكس."
+        elif any(k in low for k in ("sign in", "log in", "login", "cookie", "not a bot", "confirm you")):
+            text = "❌ المنصة دي بتطلب تسجيل دخول وبتمنع التحميل من السيرفر حاليًا (يوتيوب بيعمل كده كتير). جرّب رابط من منصة تانية."
+        elif any(k in low for k in ("private", "deleted", "not available", "removed", "404")):
+            text = "❌ الفيديو ده خاص أو محذوف أو مش متاح دلوقتي."
+        elif "empty media" in low or "no video" in low:
+            text = "❌ ملقيتش فيديو في الرابط ده. اتأكد إنه رابط منشور فيه فيديو."
+        else:
+            text = "❌ مقدرتش أنزل من الرابط ده. ممكن يكون الفيديو خاص أو محذوف، أو المنصة بتمنع التحميل من السيرفر حاليًا. جرّب رابط تاني."
+        await status.edit_text(text)
         return
     finally:
         global_slots.release()
@@ -194,13 +202,27 @@ async def run_download(update: Update, url: str, mode: str, user_id: int) -> Non
         kb = InlineKeyboardMarkup([[
             InlineKeyboardButton("🎵 تحويل لصوت MP3", callback_data=store_callback_url(url))
         ]]) if mode == "video" else None
-        if mode == "audio":
+        try:
+            if mode == "audio":
+                with open(path, "rb") as f:
+                    await update.message.reply_audio(audio=f, title=caption, filename="audio.mp3")
+            else:
+                with open(path, "rb") as f:
+                    await update.message.reply_video(video=f, caption=caption, supports_streaming=True, reply_markup=kb)
+        except Exception:
+            if mode == "audio":
+                raise
+            # لو الزرار مشكلة، ابعت الفيديو من غيره
+            log.warning("video send with button failed, retrying without", exc_info=True)
             with open(path, "rb") as f:
-                await update.message.reply_audio(audio=f, title=caption, filename="audio.mp3")
-        else:
-            with open(path, "rb") as f:
-                await update.message.reply_video(video=f, caption=caption, supports_streaming=True, reply_markup=kb)
+                await update.message.reply_video(video=f, caption=caption, supports_streaming=True)
         await status.delete()
+    except Exception as e:
+        log.warning("send failed: %s", type(e).__name__)
+        await status.edit_text(
+            "❌ التحميل تم بس مقدرتش أبعت الملف على تليجرام."
+            " ممكن يكون الملف كبير أو في مشكلة مؤقتة. جرّب تاني."
+        )
     finally:
         if path:
             cleanup(path)
