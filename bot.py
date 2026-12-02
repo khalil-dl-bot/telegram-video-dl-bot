@@ -51,6 +51,21 @@ user_busy: set[int] = set()          # مستخدم عنده تحميل شغال
 user_last_done: dict[int, float] = {}  # آخر مرة خلّص فيها تحميل
 global_slots = asyncio.Semaphore(MAX_PARALLEL)
 
+# تليجرام بيسمح بـ64 بايت بس في callback_data — بنخزن الرابط برقم قصير
+callback_urls: dict[str, str] = {}
+callback_counter = 0
+
+
+def store_callback_url(url: str) -> str:
+    global callback_counter
+    callback_counter += 1
+    key = f"a{callback_counter}"
+    callback_urls[key] = url
+    if len(callback_urls) > 500:  # تنظيف بسيط
+        for old in list(callback_urls)[:200]:
+            callback_urls.pop(old, None)
+    return key
+
 WELCOME = (
     "أهلًا 👋 أنا بوت تحميل الفيديوهات.\n\n"
     "ابعتلي رابط أي فيديو من تيك توك أو يوتيوب أو انستجرام أو فيسبوك أو إكس أو أي منصة، وهنزلهولك على طول.\n"
@@ -177,7 +192,7 @@ async def run_download(update: Update, url: str, mode: str, user_id: int) -> Non
             return
         caption = title[:200]
         kb = InlineKeyboardMarkup([[
-            InlineKeyboardButton("🎵 تحويل لصوت MP3", callback_data=f"audio|{url[:180]}")
+            InlineKeyboardButton("🎵 تحويل لصوت MP3", callback_data=store_callback_url(url))
         ]]) if mode == "video" else None
         if mode == "audio":
             with open(path, "rb") as f:
@@ -196,13 +211,16 @@ async def audio_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await q.answer()
     user_id = q.from_user.id
     data = q.data or ""
-    if not data.startswith("audio|"):
+    if not data.startswith("a"):
         return
     block = check_rate_limit(user_id)
     if block:
         await q.message.reply_text(block)
         return
-    url = data.split("|", 1)[1]
+    url = callback_urls.get(data)
+    if not url:
+        await q.message.reply_text("البوت اتشغّل من جديد ونسي الرابط ده — ابعت الرابط تاني مع كلمة «صوت» وهيجيلك MP3.")
+        return
     await q.message.reply_text("⏳ جاري استخراج الصوت...")
     user_busy.add(user_id)
     await global_slots.acquire()
